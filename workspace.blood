@@ -1,0 +1,7 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "engine/core", "engine/web",
+        "studio", "stage/rules", "stage/web"
+    ]
+}

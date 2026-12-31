@@ -1,0 +1,4 @@
+[submodule "engine"]
+	path = engine
+	url = https://github.com/machillef/blood-3d.git
+	shallow = true

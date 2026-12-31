@@ -1,0 +1,96 @@
+# A push to main with a new VERSION also publishes the package that these tests used.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.28
+  BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    # The oldest runner with a new enough Clang, so the program starts on more distributions.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          if ! command -v wasm-ld; then sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lld; fi
+      - run: ./test.sh
+      - run: ./build.sh
+      - name: Package
+        run: |
+          mkdir release
+          bash studio/stage.sh release/bloodpose
+          cp "$RUNNER_TEMP/blood/LICENSE" release/bloodpose/licenses/Blood.txt
+          cp "$RUNNER_TEMP/blood/THIRD-PARTY-NOTICES.md" release/bloodpose/licenses/Blood-third-party.md
+          tar -C release --owner=0 --group=0 -czf release/bloodpose-linux-x86_64.tar.gz bloodpose
+          cd release && sha256sum -- *.tar.gz | tee SHA256SUMS.txt
+      - name: Use the package in Chrome on SwiftShader
+        run: B3D_STUDIO_BUNDLE="$PWD/release/bloodpose" B3D_SMOKE_DIR="$RUNNER_TEMP/pictures" ./test.sh --browser
+      - name: Start the package without Blood
+        run: |
+          mkdir "$RUNNER_TEMP/home"
+          tar xzf release/bloodpose-linux-x86_64.tar.gz -C "$RUNNER_TEMP/home"
+          env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home" timeout 5 "$RUNNER_TEMP/home/bloodpose/bloodpose" --port 0 --no-vault --no-open > start.log || test $? = 124
+          grep -q http://127.0.0.1: start.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          retention-days: 7
+          compression-level: 0
+          path: |
+            release/*.tar.gz
+            release/SHA256SUMS.txt
+            VERSION
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pictures
+          retention-days: 1
+          path: ${{ runner.temp }}/pictures/*.png
+  publish:
+    # Only this job can write, and it runs no project code.
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - id: version
+        run: |
+          v=$(cat VERSION); [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          gh release view "v$v" >/dev/null 2>&1 || echo "new=true" >> "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.new
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*.tar.gz
+      - if: steps.version.outputs.new
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: gh release create "v$V" --target "$GITHUB_SHA" --title "Bloodpose $V" --generate-notes release/*.tar.gz release/SHA256SUMS.txt
