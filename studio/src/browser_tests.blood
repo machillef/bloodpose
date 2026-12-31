@@ -159,13 +159,13 @@ priv fn close_to(got: f64, want: f64, says: str) fails { b3d.Fault } { ensure((g
 /// A GLB of a red pennant. Its tracks move the mesh or the one joint that carries it, with opposite end poses and no
 /// matching procedural motion. "action" adds a dart that the arm releases at frame 22 and that hits at frame 40.
 struct PennantParts { blob: Vec<u8>, views: Vec<str>, accessors: Vec<str> }
-priv fn PennantParts.bytes(mut p: PennantParts, bytes: [u8]) -> u64 {
+fn PennantParts.bytes(mut p: PennantParts, bytes: [u8]) -> u64 {
     p.views.push("{'buffer':0,'byteOffset':${p.blob.len()},'byteLength':${bytes.len()}}")
     p.blob.append_copy(bytes.to_vec())
     while p.blob.len() % 4 != 0 { p.blob.push(0) }
     p.views.len() - 1
 }
-priv fn PennantParts.floats(mut p: PennantParts, kind: str, width: u64, xs: [f32], limits: str = "") -> u64 {
+fn PennantParts.floats(mut p: PennantParts, kind: str, width: u64, xs: [f32], limits: str = "") -> u64 {
     let raw: Vec<u8> = []
     for x in xs { raw.push_u32_le(x.to_bits()) }
     let view = p.bytes(raw)
@@ -236,7 +236,7 @@ priv fn pennant(rig: str, clips: u64) -> Vec<u8> {
     out
 }
 
-enum Part { LibraryAndControls, Filters, Action, Clips, Compared, F3dClips, F3dTrouble }
+enum Part { LibraryAndControls, Filters, Action, Clips, Compression, Compared, F3dClips, F3dTrouble }
 priv fn in_studio(part: Part) needs { std.sys.Host, std.test.Asserts } fails { b3d.Fault } {
     let opened = try desk(part is .LibraryAndControls)
     std.test.assert_msg(opened.is_ok(), if opened is .Err(e) { e.says.clone() } else { "" })
@@ -246,6 +246,7 @@ priv fn in_studio(part: Part) needs { std.sys.Host, std.test.Asserts } fails { b
         .Filters => try filters(mut d)
         .Action => try action(mut d)
         .Clips => try clips(mut d)
+        .Compression => try compression(mut d)
         .Compared => try compared(mut d)
         .F3dClips => try f3d_clips(mut d)
         .F3dTrouble => try f3d_trouble(mut d)
@@ -438,6 +439,33 @@ priv fn clips(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
     let end = d.end("humanoid1", d.start("humanoid1")?)?
     let _ = d.run(r##"click('[data-walk="1"]'); check($("#renderer").disabled && recipe().includes('"source": "retargeted"'), "Not retargeted");"##)?
     ensure(d.center("retarget")? < end - 50.0, "Retargeting kept the authored pose")?
+}
+
+@tag("program")
+test "program: offline GLB motion matches the uncompressed strip on screen" {
+    provide { std.sys.Host } { in_studio(.Compression)? }
+}
+priv fn compression(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    let codecs = ["reference", "meshopt", "khr", "draco"]
+    for name in codecs {
+        let bytes = if name == "reference" { strip_glb(true) } else { disk(try compressed_strip("skin", name))? }
+        disk(try std.sys.Fs.write("${d.dir}/$PROJECT/$name.glb", bytes))?
+    }
+    d.pose()?
+    let reference: Vec<f64> = []
+    for name in codecs {
+        let _ = d.run("await pick(arg); seek(0);", name)?
+        let x: Vec<f64> = [d.center("$name-start")?]
+        let _ = d.run("seek(.5);")?
+        x.push(d.center("$name-mid")?)
+        let _ = d.run("seek(1);")?
+        x.push(d.center("$name-end")?)
+        let _ = d.run(r##"click("#native-clips-list button:last-child"); seek(1);"##)?
+        x.push(d.center("$name-left")?)
+        ensure(x[1] > x[0] + 25.0 && x[2] > x[1] + 25.0 && x[3] < x[0] - 50.0, "$name: expected right and left motion")?
+        if name == "reference" { reference = move x; continue }
+        for i in 0..x.len() { ensure((x[i] - reference[i]).abs() < 1.0, "$name, sample $i: ${x[i]} vs ${reference[i]} px")? }
+    }
 }
 
 @tag("program")

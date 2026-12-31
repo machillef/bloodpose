@@ -78,7 +78,7 @@ fn parse_args(args: [str]) -> Result<CliOptions, str> {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         let opts = match parse_args(args) {
