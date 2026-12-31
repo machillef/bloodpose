@@ -378,7 +378,8 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
             return
         }
     }
-    // Keep the original upload as the source so a lost or damaged decode can be rebuilt.
+    // SystemFs.write uses save_atomic (0600 for a new file). An identical
+    // reupload must never truncate the source of an existing catalog entry.
     if (try std.sys.Fs.write(saved_path, req.body)) is .Err(_) {
         send_json_error(fd, 500, "write_failed", "Could not persist uploaded GLB in cache.", false)
         return

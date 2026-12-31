@@ -171,6 +171,34 @@ test "offline GLB: quantization passes through, private cache hits and damaged e
     }
 }
 
+test "offline GLB: sequential Draco can have an unreferenced point" {
+    provide { std.tasks.PoolTasks } {
+        // One triangle (0,1,2), four positions, one raw FLOAT32 attribute with ID 7.
+        let data: Vec<u8> = [68,82,65,67,79,2,2,1,0,0,0,1,4,1,0,1,2,1,1,0,9,3,0,7,0]
+        for x in [0.0f32,0.0f32,0.0f32, 1.0f32,0.0f32,0.0f32, 0.0f32,1.0f32,0.0f32, 1.0f32,1.0f32,0.0f32] {
+            data.push_u32_le(x.to_bits())
+        }
+        let doc = r#"{
+            "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+            "extensionsUsed":["KHR_draco_mesh_compression"],"extensionsRequired":["KHR_draco_mesh_compression"],
+            "meshes":[{"primitives":[{"indices":0,"attributes":{"POSITION":1},
+                "extensions":{"KHR_draco_mesh_compression":{"bufferView":0,"attributes":{"POSITION":7}}}}]}],
+            "accessors":[{"componentType":5123,"type":"SCALAR","count":3},
+                {"componentType":5126,"type":"VEC3","count":4,"min":[0,0,0],"max":[1,1,0]}],
+            "buffers":[{"byteLength":73}],"bufferViews":[{"buffer":0,"byteLength":73}]
+        }"#
+        let raw = gltf.join_glb(doc, data)
+        let decoded = decompress_glb(raw)?
+        let g = gltf.open(decoded, [])?
+        assert g.meshes[0].primitives[0].attribute("POSITION") is .Some(id) && g.accessors[id.at].count == 4
+        // The renderer keeps just the three vertices used by this triangle.
+        let model = b3d.read_glb(decoded)?
+        assert model.triangles() == 1 && model.meshes[0].parts[0].count() == 3
+        let wrong = replace_glb_json(raw, "\"count\":4", "\"count\":5")
+        assert (try decompress_glb(wrong)) is .Err(e) && e.says.contains("point count")
+    }
+}
+
 test "offline GLB: broken streams, external buffers and invalid allocation sizes fail before caching" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         std.test.with_temp_dir("bloodpose-errors") { dir =>

@@ -649,7 +649,7 @@ fn draco_count(data: [u8], mut at: u64) -> u64 fails { b3d.Fault } {
 /// bufferView's declared byteLength alone does not bound a meshopt allocation.
 fn check_streams(g: gltf.Gltf) fails { b3d.Fault } {
     if g.notes.len() > 0 { fail decode_error("Compressed GLBs must embed all images and buffers.") }
-    let (views, values, corners) = (0u64, 0u64, 0u64)
+    let (views, values, corners, sequential) = (0u64, 0u64, 0u64, 0u64)
     let (ext, khr, draco) = (false, false, false)
     for v in g.buffer_views {
         if v.byte_length > MAX_DECODE_BYTES - views { fail decode_error("Decoded buffer views exceed 128 MiB.") }
@@ -695,7 +695,16 @@ fn check_streams(g: gltf.Gltf) fails { b3d.Fault } {
             let at = 11u64
             let faces = draco_count(data, mut at)?
             let points = draco_count(data, mut at)?
-            if faces * 3 != count || points > count { fail decode_error("Invalid Draco face or point count.") }
+            // Sequential streams can retain points that no face references.
+            // Bound their decoded storage even if several streams share an accessor.
+            if faces * 3 != count || points == 0 { fail decode_error("Invalid Draco face or point count.") }
+            for (name, _) in d.attributes {
+                let .Some(a) = p.attribute(name) else { fail decode_error("Missing Draco attribute.") }
+                if a.at >= g.accessors.len() || g.accessors[a.at].count != points { fail decode_error("Invalid Draco point count.") }
+                let width = g.accessors[a.at].kind.component_count() * 4
+                if points > (MAX_DECODE_BYTES - sequential) / width { fail decode_error("Sequential Draco data exceeds 128 MiB.") }
+                sequential += points * width
+            }
         } else if data[8] == 1 {
             let at = 12u64
             let _ = draco_count(data, mut at)?
