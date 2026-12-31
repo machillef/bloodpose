@@ -1,0 +1,209 @@
+namespace b3d_studio
+
+/// Reference for the compressed fixtures: a red strip with five panels.
+/// The top row follows a child joint and moves farther than the bottom.
+fn strip_glb(skinned: bool) -> Vec<u8> {
+    let p = PennantParts { blob: [], views: [], accessors: [] }
+    let (xyz, normals, weights): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    let (indices, joints): (Vec<u8>, Vec<u8>) = ([], [])
+    for i in 0u8..6 {
+        for y in [0u8, 1] {
+            xyz.append_copy([i.to_f32() * 0.08 - 0.2, y.to_f32(), 0.0])
+            normals.append_copy([0.0, 0.0, 1.0])
+            joints.append_copy([y, 0, 0, 0])
+            weights.append_copy([1.0, 0.0, 0.0, 0.0])
+        }
+        let n = i * 2
+        if i < 5 { indices.append_copy([n, n + 2, n + 1, n + 1, n + 2, n + 3]) }
+    }
+    let index = p.bytes(indices)
+    p.accessors.push("{'bufferView':$index,'componentType':5121,'type':'SCALAR','count':30}")
+    let pos = p.floats("VEC3", 3, xyz, ",'min':[-0.2,0,0],'max':[0.2,1,0]")
+    let normal = p.floats("VEC3", 3, normals)
+    let attrs = "'POSITION':$pos,'NORMAL':$normal"
+    let scene = "'scenes':[{'nodes':[0]}],'nodes':[{'mesh':0}]"
+    if skinned {
+        let j = p.bytes(joints)
+        p.accessors.push("{'bufferView':$j,'componentType':5121,'type':'VEC4','count':12}")
+        attrs.push(",'JOINTS_0':${p.accessors.len() - 1}")
+        attrs.push(",'WEIGHTS_0':${p.floats("VEC4", 4, weights)}")
+        let inv = p.floats("MAT4", 16, [
+            1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0,
+            1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,-0.5,0.0,1.0,
+        ])
+        scene = "'scenes':[{'nodes':[0,1]}],'nodes':[{'mesh':0,'skin':0},{'name':'base','children':[2]},{'name':'tip','translation':[0,0.5,0]}],'skins':[{'joints':[1,2],'inverseBindMatrices':$inv}]"
+        let times = [i.to_f32() / 32.0 for i in 0u64..33]
+        let t = p.floats("SCALAR", 1, times, ",'min':[0],'max':[1]")
+        let clips: Vec<str> = []
+        for (name, dx) in [("Right", 0.32f32), ("Left", -0.32f32)] {
+            let (base, tip): (Vec<f32>, Vec<f32>) = ([], [])
+            for s in times {
+                base.append_copy([s * dx, 0.0, 0.0])
+                tip.append_copy([s * dx * 0.25, 0.5, 0.0])
+            }
+            let a = p.floats("VEC3", 3, base)
+            let b = p.floats("VEC3", 3, tip)
+            clips.push("{'name':'$name','channels':[{'sampler':0,'target':{'node':1,'path':'translation'}},{'sampler':1,'target':{'node':2,'path':'translation'}}],'samplers':[{'input':$t,'output':$a},{'input':$t,'output':$b}]}")
+        }
+        scene.push(",'animations':[${std.text.join(clips, ",")}]")
+    }
+    let doc = "{'asset':{'version':'2.0'},'scene':0,$scene,'meshes':[{'primitives':[{'attributes':{$attrs},'indices':0,'material':0}]}],'materials':[{'doubleSided':true,'pbrMetallicRoughness':{'baseColorFactor':[1,0,0,1],'metallicFactor':0}}],'bufferViews':[${std.text.join(p.views, ",")}],'accessors':[${std.text.join(p.accessors, ",")}],'buffers':[{'byteLength':${p.blob.len()}}]}"
+    gltf.join_glb(doc.replace("'", "\""), p.blob)
+}
+
+/// The two meshopt spellings use the same streams for this fixture.
+fn replace_glb_json(bytes: [u8], old: str, new: str) -> Vec<u8> {
+    let end = 20 + std.bytes.load_u32_le(bytes, 12).to_u64()
+    let json = std.text.from_utf8_lossy(bytes[20..end])
+    assert json.contains(old)
+    gltf.join_glb(json.replace(old, new), bytes[end + 8..])
+}
+
+fn compressed_strip(kind: str, codec: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if codec == "khr" {
+        return replace_glb_json(std.sys.Fs.read("studio/fixtures/$kind-meshopt.glb")?, EXT_MESHOPT, KHR_MESHOPT)
+    }
+    std.sys.Fs.read("studio/fixtures/$kind-$codec.glb")?
+}
+
+/// Codec vertex order can change. Compare each point at the same instant,
+/// after applying the pose and inverse bind as the renderer does.
+priv fn strip_points(m: b3d.Model, clip: Option<u64>, t: f32) -> Vec<math.Vec3> {
+    let pose = m.pose(clip, t)
+    let joints: Vec<math.Transform> = []
+    for s in m.skins { for j in 0..s.joints.len() { joints.push(pose[s.joints[j]].mul(s.inverse[j])) } }
+    let draw = b3d.Draw { node: 0, model: 0, mesh: 0, part: 0, world: pose[0], joints: if joints.len() > 0 { .Some(0) } else { .None } }
+    let part = m.meshes[0].parts[0]
+    [b3d.spot(draw, part, joints, v) for v in 0..part.count()]
+}
+
+priv fn check_strip(reference: b3d.Model, actual: b3d.Model, clip: Option<u64>, t: f32) {
+    let a = strip_points(reference, clip, t)
+    let b = strip_points(actual, clip, t)
+    assert a.len() == 12 && b.len() == a.len()
+    for v in a {
+        assert (for w in b { if v.distance(w) < 0.001 { break true } } else { false })
+    }
+}
+
+test "offline GLB: meshopt EXT/KHR and Draco preserve static geometry, joints, clips and skinned motion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let plain = b3d.read_glb(strip_glb(false))?
+        let ref = b3d.read_glb(strip_glb(true))?
+        for codec in ["meshopt", "khr", "draco"] {
+            for kind in ["static", "skin"] {
+                let raw = compressed_strip(kind, codec)?
+                assert inspect_glb_header_bytes(raw, 0.0) is .Some(h) && h.compressed
+                let decoded = decompress_glb(raw)?
+                assert inspect_glb_header_bytes(decoded, 0.0) is .Some(h) && !h.compressed
+                let m = b3d.read_glb(decoded)?
+                assert m.triangles() == 10
+                if kind == "static" {
+                    assert m.skins.len() == 0 && m.clips.len() == 0
+                    check_strip(plain, m, .None, 0.0)
+                    continue
+                }
+                assert m.skins.len() == 1 && m.skins[0].joints == ref.skins[0].joints
+                assert m.skins[0].joints.len() == 2 && m.meshes[0].parts[0].skinned
+                for j in m.skins[0].joints {
+                    assert m.bones[j].name == ref.bones[j].name && m.bones[j].parent == ref.bones[j].parent
+                }
+                assert m.clips.len() == 2
+                for i in 0..m.clips.len() {
+                    let clip = m.clips[i]
+                    assert clip.name == ref.clips[i].name && clip.length == 1.0 && clip.tracks.len() == 2
+                    for k in 0..clip.tracks.len() {
+                        let track = clip.tracks[k]
+                        assert track.bone == ref.clips[i].tracks[k].bone && track.channel == .Move
+                        assert track.times == ref.clips[i].tracks[k].times && track.times.len() == 33
+                    }
+                    for n in 0u64..65 {
+                        let time = n.to_f32() / 64.0
+                        let pose = m.pose(.Some(i), time)
+                        let expected = ref.pose(.Some(i), time)
+                        for j in m.skins[0].joints { assert pose[j].translation.distance(expected[j].translation) < 0.001 }
+                        check_strip(ref, m, .Some(i), time)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "offline GLB: quantization passes through, private cache hits and damaged entries rebuild" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("bloodpose-decode") { dir =>
+            let raw = compressed_strip("static", "meshopt")?
+            let quantized = decompress_glb(raw)?
+            let end = 20 + std.bytes.load_u32_le(quantized, 12).to_u64()
+            assert std.text.from_utf8_lossy(quantized[20..end]).contains("KHR_mesh_quantization")
+            let plain = open_glb(dir, quantized.clone())?
+            assert !plain.compressed && plain.bytes == quantized && std.sys.Fs.list(dir)?.len() == 0
+            let first = open_glb(dir, raw.clone())?
+            assert first.compressed && first.bytes == quantized
+            let entries = std.sys.Fs.list(dir)?
+            assert entries.len() == 1
+            let path = std.path.join(dir, entries[0].name)
+            let stat = std.sys.Fs.stat(path)?
+            assert stat.mode & 0o077 == 0
+            assert open_glb(dir, raw.clone())?.bytes == quantized
+            assert std.sys.Fs.stat(path)?.file_id() == stat.file_id()
+            let cached = std.sys.Fs.read(path)?
+            let damaged = cached.clone()
+            damaged[quantized.len() - 1] ^= 1
+            std.sys.Fs.write(path, damaged)?
+            assert open_glb(dir, raw.clone())?.bytes == quantized
+            assert std.sys.Fs.read(path)? == cached
+            std.sys.Fs.write(path, quantized[..12].to_vec())?
+            assert open_glb(dir, raw.clone())?.bytes == quantized
+            assert std.sys.Fs.read(path)? == cached
+            let other = open_glb(dir, compressed_strip("static", "draco")?)?
+            assert other.bytes != first.bytes && std.sys.Fs.list(dir)?.len() == 2
+            // The other entry is valid in its own right, but for a different source.
+            let other_path = std.path.join(dir, "decoded_v1_${blake3_hex(compressed_strip("static", "draco")?)}.bin")
+            std.sys.Fs.write(path, std.sys.Fs.read(other_path)?)?
+            assert open_glb(dir, raw.clone())?.bytes == quantized
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            assert (try open_glb(dir, move raw)) is .Err(e) && e.code == "write_failed"
+            assert std.sys.Fs.list(dir)?.len() == 2 // Failed rename leaves no staging file.
+        }?
+    }
+}
+
+test "offline GLB: broken streams, external buffers and invalid allocation sizes fail before caching" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("bloodpose-errors") { dir =>
+            for codec in ["meshopt", "khr", "draco"] {
+                let raw = compressed_strip("static", codec)?
+                let bin = 28 + std.bytes.load_u32_le(raw, 12).to_u64()
+                raw[bin] = 0
+                assert (try open_glb(dir, move raw)) is .Err(e) && e.code == "decompress_failed"
+            }
+            let mesh = compressed_strip("static", "meshopt")?
+            let draco = compressed_strip("static", "draco")?
+            // An independent sequential point count can exceed the declared
+            // index budget, even when the accessor itself looks reasonable.
+            let sequential = draco.clone()
+            let at = 28 + std.bytes.load_u32_le(draco, 12).to_u64()
+            sequential[at + 8] = 0
+            sequential[at + 11] = 10
+            sequential[at + 12] = 31
+            assert (try open_glb(dir, move sequential)) is .Err(e) && e.says.contains("point count")
+            for bad in [
+                replace_glb_json(mesh, "\"count\":12,\"mode\"", "\"count\":9007199254740991,\"mode\""),
+                replace_glb_json(mesh, "\"byteLength\":144", "\"byteLength\":134217728"),
+                replace_glb_json(mesh, "\"byteStride\":12", "\"byteStride\":0"),
+                replace_glb_json(mesh, "\"byteLength\":152", "\"byteLength\":152,\"uri\":\"external.bin\""),
+                replace_glb_json(mesh, "\"asset\":", "\"images\":[{\"uri\":\"external.png\"}],\"asset\":"),
+                replace_glb_json(mesh, "\"extensionsRequired\":[", "\"extensionsRequired\":[\"KHR_draco_mesh_compression\","),
+                replace_glb_json(draco, "\"count\":30", "\"count\":3000003"),
+                replace_glb_json(draco, "\"count\":12", "\"count\":9007199254740991"),
+                draco[..draco.len() - 1].to_vec(),
+            ] {
+                assert (try open_glb(dir, bad.clone())) is .Err(e) && e.code == "decompress_failed"
+            }
+            assert std.sys.Fs.list(dir)?.len() == 0
+        }?
+    }
+}

@@ -3,7 +3,7 @@
 set -euo pipefail
 dest=${1:?Expected a new Studio staging directory}
 mkdir "$dest"
-mkdir -p "$dest/ui/node_modules/f3d" "$dest/licenses"
+mkdir -p "$dest/ui/node_modules/f3d" "$dest/licenses/needle/draco"
 cp build/bloodpose-server build/studio.wasm README.md LICENSE CREDITS.md docs/studio.md "$dest/"
 cp studio/launch.sh "$dest/bloodpose"
 cp studio/ui/{index.html,studio.css,studio.js,studio-f3d.js} engine/web/host/gl.js "$dest/ui/"
@@ -22,6 +22,9 @@ while read -r hash name source; do
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/$source" -o "$dest/licenses/$name"
   echo "$hash  $dest/licenses/$name" | sha256sum -c --quiet
 done <<'NOTICES'
+5cb3f0751245549085c74e34573aedeea22d5bf4d25dc6fbcc18fd677abe3150 needle/LICENSE needle-tools/blood-3d-formats/743b8de1b84009b2f185819ad72fe412a41a4245/LICENSE
+ae90e941ca80082ad68db0e447979f0a695b25396c75d92f28ae19f0a576a1c1 needle/NOTICE.md needle-tools/blood-3d-formats/743b8de1b84009b2f185819ad72fe412a41a4245/NOTICE.md
+c95bae1d1ce0235ecccd3560b772ec1efb97f348a79f0fbe0a634f0c2ccefe2c needle/draco/LICENSE needle-tools/blood-3d-formats/743b8de1b84009b2f185819ad72fe412a41a4245/draco/LICENSE
 0b630f52d8b65a600337dd9992e95f6c010b410d85ff68801afeb4574f8ed902 F3D-third-party.md f3d-app/f3d/2770a5b90e89ea6939501810c8410386cc3f4fff/THIRD_PARTY_LICENSES.md
 11232448be82e0ea2c2c66219c2e36389f42249894070ee10c549ff182fc08b6 VTK.txt Kitware/VTK/dbb73e9cc80d20821ae63949c5f80e72fa5ea240/Copyright.txt
 7fc2014f4b819cf558dc9b14298b1ca21b2960f84ee2d2edc6267939d86eac1b HDF5.txt Kitware/VTK/dbb73e9cc80d20821ae63949c5f80e72fa5ea240/ThirdParty/hdf5/vtkhdf5/LICENSE

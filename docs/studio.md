@@ -5,7 +5,7 @@
 its directory. Keep `ui/` alongside the launcher. The archive includes both
 renderers and their local runtime files. You need a WebGL2 browser. No Blood
 compiler, npm, system F3D installation or runtime download is required to
-inspect self-contained, uncompressed GLBs.
+inspect self-contained GLBs, including supported compressed models.
 
 **From source:** run from the repository root with the [build prerequisites](../README.md#build-from-source)
 and a WebGL2 browser. Supply a GLB, a folder, or several paths. With no
@@ -49,6 +49,37 @@ Folder connections persist. Review notes and comparison slots live in the tab.
    Rescanning invalidates slots. Choose a decision and add a note, then
    **Copy for Agent** for Markdown and `blood3d.studio_recipe.v1` JSON.
    The digest identifies the served GLB, after any local decompression.
+
+## Compressed models
+
+Open a file or drop it into the window as usual. The server decodes
+`EXT_meshopt_compression`, `KHR_meshopt_compression` and indexed Draco 2.2
+triangles (`KHR_draco_mesh_compression`) in Blood. Both renderers receive the
+same decoded file. `KHR_mesh_quantization` alone needs no conversion: the
+Blood reader understands integer accessors. Decoding cannot recover precision
+lost when a model was compressed.
+
+Keep buffers and images inside the GLB. Drops are limited to 64 MiB. For a
+compressed model the input, decoded GLB, total buffer view lengths and total
+accessor values (counted at four bytes per component) each have a 128 MiB
+limit. Draco accepts up to one million triangles in total and 16 attributes
+and layers per primitive. The JSON header limit is 32 MiB. If decoding fails,
+try exporting the model as an uncompressed GLB.
+
+Studio leaves source files alone. It keeps dropped originals and atomically
+writes private decoded entries under `$XDG_CACHE_HOME/blood-3d/studio-cache`
+(normally `~/.cache/blood-3d/studio-cache`). Entries are keyed by the source
+bytes. A missing or damaged `decoded_v1_*.bin` is rebuilt on demand. You can
+remove those entries while Studio is closed.
+
+### Checking the decoder from source
+
+`./test.sh` compares original procedural strips with their compressed fixtures.
+It checks clip and joint identity and samples both one-second clips at all 33
+keys and the 32 intervening midpoints. Joint and skinned vertex positions must
+match within 1 mm. `./test.sh --browser -k 'offline GLB'` compares the red
+mesh's screen center with the reference at the start, midpoint and end of the
+first clip and the end of the opposite clip (less than one pixel apart).
 
 ## Inspect a recorded interaction
 

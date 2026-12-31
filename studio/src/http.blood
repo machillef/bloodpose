@@ -317,41 +317,21 @@ fn serve_static(fd: std.os.Fd, file_path: str, content_type: str, is_head: bool)
     send_response(fd, 200, content_type, "no-cache", [], bytes, is_head)
 }
 
-fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     let .Some(idx) = find_asset_index(cat, id) else {
         send_json_error(fd, 404, "not_found", "", is_head)
         return
     }
-    let src_path = cat.assets[idx].path.clone()
-    let is_compressed = cat.assets[idx].compressed
-    let .Ok(raw_bytes) = try std.sys.Fs.read(src_path) else {
-        send_json_error(fd, 404, "file_missing", "", is_head)
-        return
-    }
-
-    let served_bytes = raw_bytes.clone()
-    if is_compressed {
-        match dequantize_glb_to_cache(mut cat, src_path, raw_bytes) {
-            .Ready { bytes, .. } => { served_bytes = bytes }
-            .MissingTool => {
-                send_json_error(fd, 422, "meshopt_compressed", "Install @gltf-transform/cli to auto-decompress meshopt/quantized GLBs", is_head)
-                return
-            }
-            .Failed { message } => {
-                send_json_error(fd, 422, "dequantize_failed", message, is_head)
-                return
-            }
-        }
-    }
-
-    match try analyze_glb_bytes(served_bytes) {
-        .Ok(info) => { update_asset_analysis(mut cat, idx, info) }
+    let opened = match try load_glb(cat.cache_dir, cat.assets[idx]) {
+        .Ok(data) => data,
         .Err(f) => {
-            send_json_error(fd, 422, f.code, f.says, is_head)
+            let status: u16 = if f.code == "file_missing" { 404 } else if f.code == "write_failed" { 500 } else { 422 }
+            send_json_error(fd, status, f.code, f.says, is_head)
             return
         }
     }
-
+    update_asset_analysis(mut cat, idx, analyze_model(opened.model))
+    let served_bytes = opened.bytes
     let asset = cat.assets[idx]
     let etag = "\"${blake3_hex(served_bytes)}\""
     let clips_hdr = std.text.join(asset.clips, ",")
@@ -367,7 +347,7 @@ fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) nee
     send_response(fd, 200, "model/gltf-binary", "no-cache", extras, served_bytes, is_head)
 }
 
-fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.tasks.Tasks } {
     let .Some(idx) = find_asset_index(cat, id) else {
         send_json_error(fd, 404, "not_found", "", is_head)
         return
@@ -379,7 +359,7 @@ fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) nee
     send_response(fd, 200, "image/png", "public, max-age=31536000, immutable", [], png, is_head)
 }
 
-fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     if !has_glb_v2_magic(req.body) {
         send_json_error(fd, 400, "invalid_glb", "Expected a binary glTF v2 (.glb) payload.", false)
         return
@@ -391,46 +371,22 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
 
     let content_hash = blake3_hex(req.body)
     let saved_path = std.path.join(cat.cache_dir, "upload_${content_hash}.glb")
-    cat.next_tmp_id += 1
-    let pid = std.sys.Process.pid()
-    if (try atomic_write_file(cat.cache_dir, saved_path, req.body, "up_${pid}_${cat.next_tmp_id}")) is .Err(_) {
-        send_json_error(fd, 500, "write_failed", "Could not persist uploaded GLB in cache.", false)
-        return
-    }
-
-    let hdr_opt = inspect_glb_header_bytes(req.body, 0.0)
-    let is_compressed = if hdr_opt is .Some(hi) { hi.compressed } else { false }
-    let ready_bytes = req.body.clone()
-    let ready_path = saved_path.clone()
-
-    if is_compressed {
-        match dequantize_glb_to_cache(mut cat, saved_path, req.body) {
-            .Ready { bytes, path } => {
-                ready_bytes = bytes
-                ready_path = path
-            }
-            .MissingTool => {
-                send_json_error(fd, 422, "meshopt_compressed", "Install @gltf-transform/cli to auto-decompress meshopt/quantized GLBs", false)
-                return
-            }
-            .Failed { message } => {
-                send_json_error(fd, 422, "dequantize_failed", message, false)
-                return
-            }
-        }
-    }
-
-    let info = match try analyze_glb_bytes(ready_bytes) {
-        .Ok(i) => i,
+    let opened = match try open_glb(cat.cache_dir, req.body.clone()) {
+        .Ok(data) => data,
         .Err(f) => {
-            send_json_error(fd, 422, f.code, f.says, false)
+            send_json_error(fd, if f.code == "write_failed" { 500 } else { 422 }, f.code, f.says, false)
             return
         }
     }
-
+    // Keep the original upload as the source so a lost or damaged decode can be rebuilt.
+    if (try std.sys.Fs.write(saved_path, req.body)) is .Err(_) {
+        send_json_error(fd, 500, "write_failed", "Could not persist uploaded GLB in cache.", false)
+        return
+    }
+    let info = analyze_model(opened.model)
     cat.next_upload_id += 1
     let id = format_seq_id("u", cat.next_upload_id)
-    let files = if inspect_glb_header_bytes(ready_bytes,0.0) is .Some(h) { h.action_files } else { [] }
+    let files = if inspect_glb_header_bytes(opened.bytes,0.0) is .Some(h) { h.action_files } else { [] }
     let up_ver = if content_hash.len() >= 12 { content_hash[0..12].clone() } else { content_hash.clone() }
     let entry = AssetEntry {
         id: id.clone(),
@@ -439,16 +395,16 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
         category: if files.len() > 0 { "Actions" } else { "uploads" },
         action_files: files,
         rig: info.rig,
-        path: ready_path,
+        path: saved_path,
         triangles: info.triangles,
         bones: info.bones,
         height_m: info.height_m,
         clips: info.clips,
         thumb_url: "/api/thumb/$id?v=$up_ver",
-        compressed: false,
+        compressed: opened.compressed,
         uploaded: true,
         cache_key: content_hash,
-        file_size: ready_bytes.len(),
+        file_size: req.body.len(),
     }
     cat.assets.push(entry)
     let json = asset_to_json(cat.assets[cat.assets.len() - 1])
@@ -588,7 +544,7 @@ fn handle_pick_folder(fd: std.os.Fd, cat: Catalog) needs { std.sys.Process, std.
     }
 }
 
-fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.tasks.Tasks } {
     let is_head = req.method == "HEAD"
     let is_get = req.method == "GET" || is_head
     let is_post = req.method == "POST"
@@ -729,7 +685,7 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
 }
 
 /// Handles a single accepted TCP connection and always closes `conn`.
-pub fn handle_connection(move conn: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+pub fn handle_connection(move conn: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.tasks.Tasks } {
     match read_http_request(conn) {
         .Ok { req } => dispatch(conn, mut cat, cfg, req),
         .BadRequest => send_json_error(conn, 400, "bad_request", "", false),
@@ -760,7 +716,7 @@ pub fn bind_loopback(port: u16) -> BoundListener needs { std.sys.Net } fails { s
 }
 
 /// Accepts and serves connections on `listener` indefinitely.
-pub fn serve_loop(listener: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+pub fn serve_loop(listener: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.tasks.Tasks } {
     while true {
         let .Ok(conn) = try std.sys.Net.accept(listener) else { continue }
         handle_connection(move conn, mut cat, cfg)

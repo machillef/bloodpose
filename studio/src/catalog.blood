@@ -1,5 +1,5 @@
 /// Asset catalog, fast GLB JSON header inspection, blood-vault discovery,
-/// dequantization cache, b3d model analysis, and thumbnails.
+/// offline decompression cache, b3d model analysis, and thumbnails.
 namespace b3d_studio
 
 pub const GLB_MAGIC: u32 = 0x46546C67
@@ -8,8 +8,11 @@ pub const MAX_GLB_JSON_BYTES: u64 = 33554432 // 32 MiB cap for header JSON chunk
 pub const MAX_UPLOAD_BYTES: u64 = 67108864   // 64 MiB upload limit
 
 const VAULT_TIMEOUT_NS: u64 = 15000000000    // 15s
-const DEQUANT_TIMEOUT_NS: u64 = 60000000000  // 60s
-const NPX_TIMEOUT_NS: u64 = 120000000000     // 120s
+const MAX_MODEL_BYTES: u64 = 536870912 // b3d.read_glb's 512 MiB limit
+const MAX_DECODE_BYTES: u64 = 134217728
+const EXT_MESHOPT: str = "EXT_meshopt_compression"
+const KHR_MESHOPT: str = "KHR_meshopt_compression"
+const DRACO: str = "KHR_draco_mesh_compression"
 const THUMB_SIZE: u32 = 192
 
 /// One discoverable or uploaded Studio asset.
@@ -52,12 +55,7 @@ pub struct ModelAnalysis {
     pub clips: Vec<str>
 }
 
-/// Result of auto-decompressing a meshopt/quantized GLB into the private cache.
-pub enum DequantResult {
-    Ready { bytes: Vec<u8>, path: str }
-    MissingTool
-    Failed { message: str }
-}
+struct OpenGlb { bytes: Vec<u8>, model: b3d.Model, compressed: bool }
 
 /// Mutable catalog state shared across requests on the single-threaded server loop.
 pub struct Catalog {
@@ -259,7 +257,8 @@ fn doc_has_compressed_ext(root: std.json.DocNode, key: str) -> bool {
     for i in 0..arr.len() {
         let .Some(item) = arr.at(i) else { continue }
         let s = item.as_str() ?? ""
-        if s == "EXT_meshopt_compression" || s == "KHR_mesh_quantization" {
+        // KHR_mesh_quantization alone uses ordinary integer accessors that b3d reads directly.
+        if s == EXT_MESHOPT || s == KHR_MESHOPT || s == DRACO {
             return true
         }
     }
@@ -474,9 +473,7 @@ fn compute_model_height(m: b3d.Model) -> f32 {
     if span.is_finite() && span > 1.0e-4 { span } else { 0.0 }
 }
 
-/// Parses a GLB in-process using `b3d.read_glb` and computes exact rig, height, clips, triangles, bones.
-pub fn analyze_glb_bytes(bytes: [u8]) -> ModelAnalysis fails { b3d.Fault } {
-    let model = b3d.read_glb(bytes)?
+fn analyze_model(model: b3d.Model) -> ModelAnalysis {
     let is_hum = model.skins.len() > 0 && b3d.detect_humanoid_map(model).is_some()
     let rig = if is_hum {
         "humanoid"
@@ -503,7 +500,7 @@ pub fn analyze_glb_bytes(bytes: [u8]) -> ModelAnalysis fails { b3d.Fault } {
 }
 
 // ---------------------------------------------------------------------------
-// Private 0700 cache & dequantization
+// Private 0700 cache & decompression
 // ---------------------------------------------------------------------------
 
 fn ensure_private_dir(path: str) needs { std.sys.Fs } {
@@ -631,79 +628,156 @@ pub fn atomic_write_file(cache_dir: str, dst_path: str, bytes: [u8], tmp_tag: st
     }
 }
 
-fn run_dequant_cmd(program: str, args: [str], timeout_ns: u64) -> Result<bool, str> needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    cmd.args = args.to_vec()
-    cmd.timeout_ns = timeout_ns
-    let out = try std.sys.Process.run_status(cmd)
-    match out {
-        .Err(e) => {
-            if e.kind == .NotFound { return .Ok(false) }
-            .Err("failed to run $program: ${e.path}")
+fn decode_error(message: str) -> b3d.Fault {
+    b3d.Fault { code: "decompress_failed", says: message.clone(), hint: "Export a self-contained GLB with uncompressed geometry." }
+}
+
+/// Draco 2.2 stores counts as unsigned variable-length integers.
+fn draco_count(data: [u8], mut at: u64) -> u64 fails { b3d.Fault } {
+    let n = 0u64
+    for i in 0u64..5 {
+        if at >= data.len() { break }
+        let b = data[at]
+        at += 1
+        n |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return n }
+    }
+    fail decode_error("Invalid Draco count.")
+}
+
+/// Bound the aggregate before Needle allocates all streams in parallel. A
+/// bufferView's declared byteLength alone does not bound a meshopt allocation.
+fn check_streams(g: gltf.Gltf) fails { b3d.Fault } {
+    if g.notes.len() > 0 { fail decode_error("Compressed GLBs must embed all images and buffers.") }
+    let (views, values, corners) = (0u64, 0u64, 0u64)
+    let (ext, khr, draco) = (false, false, false)
+    for v in g.buffer_views {
+        if v.byte_length > MAX_DECODE_BYTES - views { fail decode_error("Decoded buffer views exceed 128 MiB.") }
+        views += v.byte_length
+        // The typed reader retains malformed optional extensions as untyped JSON.
+        for extra in v.untyped {
+            if extra.name == EXT_MESHOPT || extra.name == KHR_MESHOPT { fail decode_error("Invalid meshopt extension.") }
         }
-        .Ok(res) => {
-            match res.status {
-                .Code { code } => if code == 0 { .Ok(true) } else { .Err("$program exited with code $code") },
-                .Signal { number } => .Err("$program killed by signal $number"),
-                .Unknown => .Err("$program exited unexpectedly"),
-            }
+        let (count, stride) = if v.ext_meshopt_compression is .Some(x) {
+            if v.khr_meshopt_compression.is_some() { fail decode_error("Ambiguous meshopt buffer view.") }
+            ext = true
+            (x.count, x.byte_stride)
+        } else if v.khr_meshopt_compression is .Some(x) {
+            khr = true
+            (x.count, x.byte_stride)
+        } else { continue }
+        if stride == 0 || stride > 256 || count == 0 || count > MAX_DECODE_BYTES / stride || count * stride != v.byte_length {
+            fail decode_error("Invalid meshopt count, stride or byte length.")
+        }
+    }
+    for a in g.accessors {
+        let width = a.kind.component_count() * 4
+        if width == 0 || a.count > (MAX_DECODE_BYTES - values) / width {
+            fail decode_error("Invalid accessor or more than 128 MiB of expanded values.")
+        }
+        values += a.count * width
+    }
+    for m in g.meshes { for p in m.primitives {
+        for extra in p.untyped { if extra.name == DRACO { fail decode_error("Invalid Draco extension.") } }
+        let .Some(d) = p.khr_draco_mesh_compression else { continue }
+        let .Some(i) = p.indices else { fail decode_error("Expected indexed Draco triangles.") }
+        if i.at >= g.accessors.len() || d.attributes.len() == 0 || d.attributes.len() > 16 {
+            fail decode_error("Invalid Draco attributes or index accessor.")
+        }
+        // Needle bounds faces by the index accessor. Sequential Draco has an
+        // independent point count; Edgebreaker may allocate a mesh per layer.
+        let count = g.accessors[i.at].count
+        corners += count
+        if corners > 3000000 { fail decode_error("Draco geometry exceeds one million triangles.") }
+        let .Some(data) = g.buffer_view_bytes(d.buffer_view) else { fail decode_error("Missing Draco data.") }
+        if data.len() < 12 { fail decode_error("Truncated Draco header.") }
+        if data[8] == 0 {
+            let at = 11u64
+            let faces = draco_count(data, mut at)?
+            let points = draco_count(data, mut at)?
+            if faces * 3 != count || points > count { fail decode_error("Invalid Draco face or point count.") }
+        } else if data[8] == 1 {
+            let at = 12u64
+            let _ = draco_count(data, mut at)?
+            let faces = draco_count(data, mut at)?
+            if faces * 3 != count || at >= data.len() || data[at] > 16 { fail decode_error("Invalid Draco face or layer count.") }
+        }
+        draco = true
+    } }
+    for (codec, found) in [(EXT_MESHOPT, ext), (KHR_MESHOPT, khr), (DRACO, draco)] {
+        if (g.extensions_used.contains(codec) || g.extensions_required.contains(codec)) && !found {
+            fail decode_error("Missing $codec stream.")
         }
     }
 }
 
-/// Returns decompressed GLB bytes if cached or dequantizer succeeds.
-/// Uses atomic write into `<cache_dir>/<blake3>_raw.glb`.
-pub fn dequantize_glb_to_cache(mut cat: Catalog, src_path: str, raw_bytes: [u8]) -> DequantResult needs { std.sys.Fs, std.sys.Process } {
-    let hash = blake3_hex(raw_bytes)
-    let dst = std.path.join(cat.cache_dir, "${hash}_raw.glb")
+fn decompress_glb(raw: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { b3d.Fault } {
+    if raw.len() > MAX_DECODE_BYTES || glb_json_length(raw).is_none() || std.bytes.load_u32_le(raw, 8).to_u64() != raw.len() {
+        fail decode_error("Compressed GLB length is invalid or exceeds 128 MiB.")
+    }
+    let g = try { gltf.open(raw, [])? } catch { gltf.Error { why } => fail decode_error(why) }
+    check_streams(g)?
+    try { gltf_compress.decompress(mut g)? } catch { gltf_compress.Error { why } => fail decode_error(why) }
+    let decoded = g.to_glb()
+    if decoded.len() > MAX_DECODE_BYTES { fail decode_error("Decoded GLB exceeds 128 MiB.") }
+    decoded
+}
 
-    // Fast cache hit.
-    if (try std.sys.Fs.read(dst)) is .Ok(cached) {
-        if has_glb_v2_magic(cached) {
-            return .Ready { bytes: cached, path: dst }
+/// A single atomic entry binds the decoded bytes to their source. A valid GLB
+/// header cannot detect a damaged vertex or a cache entry from a different file.
+fn cache_digest(key: str, bytes: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(key))
+    h.update(bytes)
+    h.finish()
+}
+
+fn open_glb(cache_dir: str, move raw: Vec<u8>) -> OpenGlb needs { std.sys.Fs, std.tasks.Tasks } fails { b3d.Fault } {
+    let .Some(info) = inspect_glb_header_bytes(raw, 0.0) else {
+        fail b3d.Fault { code: "bad_glb", says: "Expected a GLB v2 with meshes and a valid JSON chunk up to 32 MiB.", hint: "" }
+    }
+    let compressed = info.compressed
+    if !compressed {
+        let model = b3d.read_glb(raw)?
+        return OpenGlb { bytes: move raw, model, compressed }
+    }
+    let write_error = b3d.Fault { code: "write_failed", says: "Cannot store the decoded model in the private Studio cache.", hint: "" }
+    let .Ok(dir) = try std.sys.Fs.stat(cache_dir) else { fail write_error }
+    if dir.kind != .Dir || dir.mode & 0o077 != 0 { fail write_error }
+    let key = "decoded_v1_${blake3_hex(raw)}"
+    let dst = std.path.join(cache_dir, "$key.bin")
+    if (try std.sys.Fs.read_regular_bounded_nofollow(dst, MAX_DECODE_BYTES + 32)) is .Ok(entry) && entry.len() > 32 {
+        let bytes = std.bytes.Bytes.into_vec(move entry)
+        let n = bytes.len() - 32
+        let digest = cache_digest(key, bytes[0..n])
+        if bytes[n..] == digest[..] {
+            bytes.truncate(n)
+            if (try b3d.read_glb(bytes)) is .Ok(model) { return OpenGlb { bytes, model, compressed } }
         }
     }
+    let bytes = decompress_glb(raw)?
+    let model = b3d.read_glb(bytes)?
+    let .Ok(tmp) = try std.sys.AtomicFile.create(dst, 0o600) else { fail write_error }
+    if (try tmp.write_all(bytes)).is_err() || (try tmp.write_all(cache_digest(key, bytes))).is_err() {
+        tmp.abort()
+        fail write_error
+    }
+    if (try tmp.commit()).is_err() { fail write_error }
+    OpenGlb { bytes, model, compressed }
+}
 
-    cat.next_tmp_id += 1
-    let pid = std.sys.Process.pid()
-    let tmp = std.path.join(cat.cache_dir, ".dequant_${pid}_${cat.next_tmp_id}.glb")
-
-    let args1: Vec<str> = ["dequantize", src_path.clone(), tmp.clone()]
-    let tried = run_dequant_cmd("gltf-transform", args1, DEQUANT_TIMEOUT_NS)
-    match tried {
-        .Ok(true) => {}
-        .Ok(false) => {
-            let args2: Vec<str> = ["-y", "@gltf-transform/cli", "dequantize", src_path.clone(), tmp.clone()]
-            match run_dequant_cmd("npx", args2, NPX_TIMEOUT_NS) {
-                .Ok(true) => {}
-                .Ok(false) => {
-                    if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-                    return .MissingTool
-                }
-                .Err(msg) => {
-                    if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-                    return .Failed { message: msg.clone() }
-                }
+fn load_glb(cache_dir: str, asset: AssetEntry) -> OpenGlb needs { std.sys.Fs, std.tasks.Tasks } fails { b3d.Fault } {
+    let limit = if asset.compressed { MAX_DECODE_BYTES } else { MAX_MODEL_BYTES }
+    let raw = match try std.sys.Fs.read_regular_bounded(asset.path, limit) {
+        .Ok(data) => std.bytes.Bytes.into_vec(move data),
+        .Err(e) => {
+            if e.kind == .Invalid {
+                fail b3d.Fault { code: "bad_glb", says: "Expected a regular GLB up to ${limit / 1048576} MiB.", hint: "" }
             }
-        }
-        .Err(msg) => {
-            if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-            return .Failed { message: msg.clone() }
+            fail b3d.Fault { code: "file_missing", says: "Could not read the source file.", hint: "" }
         }
     }
-    let out_bytes = (try std.sys.Fs.read(tmp)).ok() ?? {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .Failed { message: "dequantizer produced no output file" }
-    }
-    if !has_glb_v2_magic(out_bytes) {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .Failed { message: "dequantizer output is not a valid GLB v2" }
-    }
-    if (try std.sys.Fs.rename(tmp, dst)) is .Err(e) {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .Failed { message: "failed to store cached GLB: ${e.path}" }
-    }
-    .Ready { bytes: out_bytes, path: dst }
+    open_glb(cache_dir, move raw)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,7 +1459,7 @@ pub fn update_asset_analysis(mut cat: Catalog, idx: u64, info: ModelAnalysis) {
 
 /// Returns PNG thumbnail bytes for a disk or uploaded GLB via memory cache, disk cache,
 /// optional `blood-vault preview`, or universal pure-Blood `render_model_thumb`.
-pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if idx >= cat.assets.len() { return .None }
     let asset = cat.assets[idx]
     let cache_key = asset.cache_key.clone()
@@ -1393,7 +1467,8 @@ pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> n
         return .Some(cached)
     }
     let dst = std.path.join(cat.cache_dir, "thumb_v2_${cache_key}.png")
-    if (try std.sys.Fs.read(dst)) is .Ok(cached) {
+    if (try std.sys.Fs.read_regular_bounded_nofollow(dst, 2097152)) is .Ok(data) {
+        let cached = std.bytes.Bytes.into_vec(move data)
         if is_valid_png(cached) {
             cat.thumb_mem.insert(cache_key, cached.clone())
             return .Some(cached)
@@ -1401,7 +1476,7 @@ pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> n
     }
 
     // Try blood-vault preview first for indexed disk assets when available.
-    if cat.vault_available && !asset.uploaded {
+    if cat.vault_available && !asset.uploaded && !asset.compressed {
         cat.next_tmp_id += 1
         let pid = std.sys.Process.pid()
         let tmp = std.path.join(cat.cache_dir, ".thumb_${pid}_${cat.next_tmp_id}.png")
@@ -1429,16 +1504,8 @@ pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> n
     }
 
     // Universal fallback: render directly from the GLB bytes in pure Blood.
-    let .Ok(raw_bytes) = try std.sys.Fs.read(asset.path) else { return .None }
-    let ready_bytes = raw_bytes.clone()
-    if asset.compressed {
-        match dequantize_glb_to_cache(mut cat, asset.path, raw_bytes) {
-            .Ready { bytes, .. } => { ready_bytes = bytes }
-            _ => { return .None }
-        }
-    }
-    let .Ok(model) = try b3d.read_glb(ready_bytes) else { return .None }
-    let png = render_model_thumb(model)
+    let .Ok(opened) = try load_glb(cat.cache_dir, asset) else { return .None }
+    let png = render_model_thumb(opened.model)
     if !is_valid_png(png) { return .None }
     cat.next_tmp_id += 1
     let pid = std.sys.Process.pid()

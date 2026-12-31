@@ -47,7 +47,7 @@ fn make_minimal_biped_glb() -> Vec<u8> fails { b3d.Fault } {
     b3d.write_glb_ex(scene, lib, cast, posed, b3d.ExportOptions { rig: true, cameras: false, lights: false })?
 }
 
-fn send_and_recv(port: u16, req_bytes: [u8], mut cat: Catalog, cfg: ServerConfig, listener: std.os.Fd) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } fails { std.sys.IoError } {
+fn send_and_recv(port: u16, req_bytes: [u8], mut cat: Catalog, cfg: ServerConfig, listener: std.os.Fd) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
     let client = std.sys.Net.connect(addr, .None)?
     if (try std.sys.Net.send(client, req_bytes)) is .Err(e) {
@@ -265,7 +265,7 @@ test "parse_args accepts positional folder and glb paths alongside flags" {
     assert parse_args(["--unknown-flag"]).is_err()
 }
 
-fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, b3d.Fault } {
+fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener: std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, b3d.Fault } {
     let token = generate_token()?
     assert token.len() == 32
 
@@ -466,14 +466,43 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     assert j12.contains("\"supported\":false")
     assert j12.contains("\"cancelled\":false")
     assert j12.contains("\"path\":\"\"")
+
+    // The upload remains a recoverable source. GET and thumbnails use the same
+    // decode path as a file discovered on disk, including after cache damage.
+    let packed = compressed_strip("skin", "draco")?
+    let upload = std.bytes.Bytes.new()
+    upload.push_str("POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\nContent-Length: ${packed.len()}\r\n\r\n")
+    upload.push_bytes(packed)
+    let (up, body) = split_http_response(send_and_recv(port, upload.view_of(), mut cat, cfg, listener)?)
+    assert up.starts_with("HTTP/1.1 200") && std.text.from_utf8(body)?.contains("\"id\":\"u0002\"")
+    let source = std.path.join(cache_dir, "upload_${blake3_hex(packed)}.glb")
+    let before = std.sys.Fs.stat(source)?
+    let decoded = std.path.join(cache_dir, "decoded_v1_${blake3_hex(packed)}.bin")
+    std.sys.Fs.write(decoded, packed)?
+    let asset = std.bytes.of_str("GET /api/asset/u0002 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (head, bytes) = split_http_response(send_and_recv(port, asset, mut cat, cfg, listener)?)
+    assert head.starts_with("HTTP/1.1 200") && head.contains("X-Asset-Clips: Right,Left")
+    assert head.contains("ETag: \"${blake3_hex(bytes)}\"") && bytes != packed
+    assert b3d.read_glb(bytes)?.triangles() == 10
+    std.sys.Fs.remove(decoded)?
+    let thumb = std.bytes.of_str("GET /api/thumb/u0002 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (hdr, png) = split_http_response(send_and_recv(port, thumb, mut cat, cfg, listener)?)
+    assert hdr.starts_with("HTTP/1.1 200") && is_valid_png(png) && std.sys.Fs.exists(decoded)?
+    assert std.sys.Fs.stat(source)? == before && std.sys.Fs.read(source)? == packed
+
+    let damaged = upload.view_of().to_vec()
+    damaged[damaged.len() - packed.len() + 8] ^= 1
+    let (bad, error) = split_http_response(send_and_recv(port, damaged, mut cat, cfg, listener)?)
+    assert bad.starts_with("HTTP/1.1 422") && std.text.from_utf8(error)?.contains("decompress_failed")
+    assert cat.next_upload_id == 2
 }
 
 test "loopback TCP integration covers auth, catalog, upload, asset fetch, and thumbnails" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bloodpose-test-")?
         let tmp_dir_path = tmp.path()
         let cache_dir = std.path.join(tmp_dir_path, "cache")
-        if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(e) {
+        if (try std.sys.Fs.create_dir_mode(cache_dir, 0o700)) is .Err(e) {
             tmp.close_quiet()
             fail e
         }

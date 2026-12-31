@@ -25,6 +25,7 @@ Browse the library by project, category, tag and rig, or search it. You can also
 - Save two moments as A and B, even from different models, and switch between them with the same framing and light.
 - "Copy for Agent" copies your note, decision and exact view as Markdown and JSON to paste to a coding agent.
 - A recorded game action with several participants plays on one timeline.
+- The local server decodes meshopt (EXT and KHR) and Draco geometry offline. Originals stay untouched.
 - The same file can switch between Blood 3D and F3D, with a depth view in F3D.
 
 ## Build from source
@@ -39,6 +40,9 @@ cd bloodpose
 
 ## Limits
 
-Bloodpose does not edit or save models. The Blood renderer has no shape-key animation, and compressed GLBs may not open. Needs Linux x86-64 and a WebGL2 browser. Tested only in Chromium-based browsers.
+Bloodpose does not edit or save models. Use self-contained GLBs within the
+[decoder limits](docs/studio.md#compressed-models). The Blood renderer has no
+shape-key animation. Needs Linux x86-64 and a WebGL2 browser. Tested only in
+Chromium-based browsers.
 
 [docs/studio.md](docs/studio.md) explains how a Blood 3D game records an action. F3D and its parts keep their own licenses (see [CREDITS.md](CREDITS.md)). License: MIT ([LICENSE](LICENSE)). Personal project; external PRs and issues are closed.
